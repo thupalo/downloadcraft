@@ -451,6 +451,14 @@ impl CapturedHeaders {
     }
 }
 
+/// The server's name (made safe, so without leading dots) is the name the
+/// download already has, dots and all: `.conversion_complete` from a model.
+/// Keep that name; renaming would only drop the dot it was given on purpose.
+/// A server alone never makes a hidden file: its own leading dots still go.
+fn is_own_name_without_dots(cur: &str, server_name: &str) -> bool {
+    cur.starts_with('.') && cur.trim_start_matches('.') == server_name
+}
+
 /// Headers reqwest removes by itself when a redirect goes to another host
 /// (`reqwest::redirect::remove_sensitive_headers`): these never follow one.
 fn dropped_on_cross_host_redirect(name: &str) -> bool {
@@ -1971,8 +1979,11 @@ async fn download_inner(
         .unwrap_or(false);
     if opts.allow_rename {
         if let Some(n) = disp {
-            dest.set_file_name(&n);
-            mutex_guard(&shared.resolved_name).replace(n);
+            let cur = dest.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            if !is_own_name_without_dots(&cur, &n) {
+                dest.set_file_name(&n);
+                mutex_guard(&shared.resolved_name).replace(n);
+            }
         } else if !probe_is_html {
             // …or at least fix the extension from the MIME type when the
             // URL yielded no usable name (`download_123.bin` or bare
@@ -3715,6 +3726,19 @@ mod tests {
         let other = opts.get(&client, "https://ads.other.net/s0.ts").build().unwrap();
         assert!(other.headers().get("authorization").is_none());
         assert!(!CapturedHeaders::for_url("https://h.example/x", &std::collections::BTreeMap::new()).applies_to("https://h.example/x"));
+    }
+
+    #[test]
+    fn a_chosen_leading_dot_survives_the_servers_name() {
+        // Hugging Face names `.conversion_complete`; made safe it loses the dot.
+        let server = sanitize_filename(".conversion_complete");
+        assert_eq!(server, "conversion_complete");
+        assert!(is_own_name_without_dots(".conversion_complete", &server));
+        // Any other name from the server still renames the file…
+        assert!(!is_own_name_without_dots(".conversion_complete", "report.pdf"));
+        // …and a name without a dot of its own is not given one.
+        assert!(!is_own_name_without_dots("download_12.bin", "conversion_complete"));
+        assert!(!is_own_name_without_dots("conversion_complete", "conversion_complete"));
     }
 
     /// A Hugging Face token (Authorization) on a file the site redirects to
