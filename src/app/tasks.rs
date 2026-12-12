@@ -320,7 +320,10 @@ impl CraftApp {
                         && task.shared.succeeded.load(Ordering::SeqCst);
                     let complete = match d.total_bytes {
                         Some(t) if adaptive => (t > 0 && dl >= t) || merged_ok,
-                        Some(t) => t > 0 && dl >= t && landed >= t,
+                        Some(t) => (t > 0 && dl >= t && landed >= t)
+                            // Known to be empty (a model's marker file): the
+                            // engine's clean end and the file are the proof.
+                            || (t == 0 && d.dest_path().is_file()),
                         // unknown size: only a clean end WITH bytes counts
                         None => !cancelled && dl > 0,
                     };

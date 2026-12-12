@@ -227,7 +227,8 @@ fn tick(rt: &tokio::runtime::Runtime, tasks: &mut HashMap<u64, Task>, max: usize
                 let err = t.shared.error.lock().ok().and_then(|g| g.clone());
                 let landed = crate::model::size_on_disk(&d.dest_path());
                 d.status = match err {
-                    None if landed > 0 => {
+                    // A file known to be empty (size 0 listed) also counts.
+                    None if landed > 0 || (d.total_bytes == Some(0) && d.dest_path().is_file()) => {
                         d.downloaded_bytes = landed;
                         d.total_bytes = Some(landed);
                         Status::Completed

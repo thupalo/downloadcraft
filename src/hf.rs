@@ -269,11 +269,14 @@ fn queue(base: &str, repo: &str, files: &[HfFile], on: &[bool], folder: &str, to
         let mut item = crate::model::DownloadItem::new(
             0,
             file_url(base, repo, &f.path),
-            crate::engine::sanitize_filename(&name),
+            model_file_name(&name),
             dir.to_string_lossy().to_string(),
             prefs.connections,
         );
-        item.total_bytes = (f.size > 0).then_some(f.size);
+        // Hugging Face lists every file's exact size, 0 included: an empty
+        // marker file (`.conversion_complete`) is then finished, not "ended
+        // early".
+        item.total_bytes = Some(f.size);
         item.checksum_sha256 = f.sha256.clone();
         item.description = format!("Hugging Face: {repo}");
         if !token.is_empty() {
@@ -286,6 +289,16 @@ fn queue(base: &str, repo: &str, files: &[HfFile], on: &[bool], folder: &str, to
     }
     crate::confirm::request_start(&ids);
     Ok(ids.len())
+}
+
+/// A model file's name on disk: made safe like any other, but a leading dot
+/// stays (`.conversion_complete`, `.gitattributes`): the tools that read a
+/// model folder look for the file by its own name.
+fn model_file_name(name: &str) -> String {
+    match name.strip_prefix('.') {
+        Some(rest) if !rest.trim_start_matches('.').is_empty() => format!(".{}", crate::engine::sanitize_filename(rest)),
+        _ => crate::engine::sanitize_filename(name),
+    }
 }
 
 pub fn spawn(input: &str) {
@@ -764,6 +777,16 @@ mod tests {
             f("tokenizer.json", 9_000_000),
         ];
         assert_eq!(default_pick(&files), vec![false, true, true, true, true, false, false, false, true]);
+    }
+
+    #[test]
+    fn model_file_names_keep_a_leading_dot() {
+        assert_eq!(model_file_name(".conversion_complete"), ".conversion_complete");
+        assert_eq!(model_file_name("config.json"), "config.json");
+        assert_eq!(model_file_name(".a:b"), ".a_b");
+        // Never "." or ".." or a bare dot run.
+        assert_eq!(model_file_name("."), "download.bin");
+        assert_eq!(model_file_name(".."), "download.bin");
     }
 
     #[test]

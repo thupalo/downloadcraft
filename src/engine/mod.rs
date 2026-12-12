@@ -451,6 +451,12 @@ impl CapturedHeaders {
     }
 }
 
+/// Headers reqwest removes by itself when a redirect goes to another host
+/// (`reqwest::redirect::remove_sensitive_headers`): these never follow one.
+fn dropped_on_cross_host_redirect(name: &str) -> bool {
+    matches!(name.to_ascii_lowercase().as_str(), "authorization" | "cookie" | "cookie2" | "proxy-authorization" | "www-authenticate")
+}
+
 /// Which captured request headers may be replayed by the engine. Cookie and
 /// Referer travel in their own fields; hop-by-hop, range and fetch-metadata
 /// headers are the engine's own business.
@@ -744,14 +750,18 @@ impl EngineOpts {
         // strips only Authorization/Cookie: an x-* token or Origin would
         // follow a redirect to any host. Refuse redirects that leave the
         // captured site instead (the browser already resolved its own).
+        // Only Authorization captured (a Hugging Face token): reqwest drops
+        // it on a redirect to another host, so nothing would leak, and such
+        // sites send every large file to their CDN; those redirects follow.
         let redirect = match self.captured_headers.headers.is_empty() {
             true => reqwest::redirect::Policy::limited(10),
             false => {
                 let site = self.captured_headers.site.clone();
+                let would_leak = self.captured_headers.headers.iter().any(|(k, _)| !dropped_on_cross_host_redirect(k));
                 reqwest::redirect::Policy::custom(move |attempt| {
                     if attempt.previous().len() >= 10 {
                         attempt.error("too many redirects")
-                    } else if site_of_url(attempt.url().as_str()).as_deref() != Some(site.as_str()) {
+                    } else if would_leak && site_of_url(attempt.url().as_str()).as_deref() != Some(site.as_str()) {
                         attempt.error("redirected to another site while carrying captured browser headers; capture the video again from its page")
                     } else {
                         attempt.follow()
@@ -3705,6 +3715,54 @@ mod tests {
         let other = opts.get(&client, "https://ads.other.net/s0.ts").build().unwrap();
         assert!(other.headers().get("authorization").is_none());
         assert!(!CapturedHeaders::for_url("https://h.example/x", &std::collections::BTreeMap::new()).applies_to("https://h.example/x"));
+    }
+
+    /// A Hugging Face token (Authorization) on a file the site redirects to
+    /// its CDN: the redirect is followed and the token stays behind; an x-*
+    /// header, which reqwest would carry along, still refuses it.
+    /// Linux only: the CDN listens on 127.0.0.2, another site than 127.0.0.1.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_authorization_token_follows_no_redirect_to_another_site() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let cdn = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
+        let cdn_url = format!("http://127.0.0.2:{}/blob", cdn.local_addr().unwrap().port());
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = cdn.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let _ = seen_tx.send(req.contains("\r\nauthorization:"));
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+            }
+        });
+        let site = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let site_url = format!("http://127.0.0.1:{}/resolve/main/model.safetensors", site.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = site.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let _ = s.read(&mut buf).await;
+                let reply = format!("HTTP/1.1 302 Found\r\nLocation: {cdn_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = s.write_all(reply.as_bytes()).await;
+            }
+        });
+        let with = |name: &str| {
+            let map = std::collections::BTreeMap::from([(name.to_string(), "secret".to_string())]);
+            EngineOpts { captured_headers: CapturedHeaders::for_url(&site_url, &map), ..EngineOpts::default() }
+        };
+        let opts = with("Authorization");
+        let client = opts.build_client().unwrap();
+        let r = opts.get(&client, &site_url).send().await.expect("redirect to the CDN followed");
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.text().await.unwrap(), "ok");
+        assert_eq!(seen_rx.recv().await, Some(false), "the token must not reach the CDN");
+        let opts = with("x-token");
+        let client = opts.build_client().unwrap();
+        let err = opts.get(&client, &site_url).send().await.expect_err("an x-* header would leak: refused");
+        assert!(err.is_redirect(), "{err:#}");
+        let why = std::error::Error::source(&err).map(|e| e.to_string()).unwrap_or_default();
+        assert!(why.contains("another site"), "{why}");
     }
 
     #[test]
