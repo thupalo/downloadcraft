@@ -40,6 +40,13 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
         .clamp(1, 16);
     let data = config_dir().ok_or_else(|| anyhow::anyhow!("no settings folder"))?;
     std::fs::create_dir_all(&data)?;
+    // The main window's instance slot, held for the life of the process:
+    // other front-ends (MCP, capture dialogs) then see the app as running and
+    // leave the queue to this process instead of starting the window, and a
+    // window and a server never run the same queue side by side.
+    let _instance = crate::model::claim_window("main").ok_or_else(|| {
+        anyhow::anyhow!("Download Craft is already running with this settings folder ({}); close it first", data.display())
+    })?;
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     rt.spawn(async move {
@@ -220,7 +227,8 @@ fn tick(rt: &tokio::runtime::Runtime, tasks: &mut HashMap<u64, Task>, max: usize
                 let err = t.shared.error.lock().ok().and_then(|g| g.clone());
                 let landed = crate::model::size_on_disk(&d.dest_path());
                 d.status = match err {
-                    None if landed > 0 => {
+                    // A file known to be empty (size 0 listed) also counts.
+                    None if landed > 0 || (d.total_bytes == Some(0) && d.dest_path().is_file()) => {
                         d.downloaded_bytes = landed;
                         d.total_bytes = Some(landed);
                         Status::Completed
